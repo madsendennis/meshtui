@@ -346,12 +346,27 @@ PLY/STL/OBJ/DRC/GLB file opens it in a Kitty-graphics-capable terminal, run
 
 The installer registers the mesh MIME types (with a high glob weight so ASCII
 meshes aren't misdetected as `text/plain`), installs a `meshtui.desktop`
-entry, and sets MeshTUI as the default handler. It launches MeshTUI via
+entry, sets MeshTUI as the default handler, and registers a
+`meshtui.thumbnailer` so file managers show rendered mesh previews as icons.
+It launches MeshTUI via
 `xdg-terminal-exec` when available (your configured terminal preference),
 falling back to `kitty`; override with e.g. `TERMINAL_CMD=ghostty
 ./integrations/freedesktop/install.sh`. Everything installs under
 `$XDG_DATA_HOME` (`~/.local/share` by default) — no root needed. Restart your
 file manager to pick up the change.
+
+One caveat for **GNOME Files (Nautilus)** thumbnails: gnome-desktop runs
+thumbnailers inside a bubblewrap sandbox that mounts only `/usr`, so the
+thumbnailer binary must live under `/usr`. If you installed meshtui to
+`~/.local/bin`, run
+
+```bash
+sudo install -Dm755 "$(command -v meshtui)" /usr/bin/meshtui
+./integrations/freedesktop/install.sh   # re-run so the thumbnailer points at /usr/bin
+```
+
+(the installer warns about this too). Opening meshes via Enter/double-click
+is unaffected — only icon previews need the `/usr` copy.
 
 ## Remote and headless servers
 
