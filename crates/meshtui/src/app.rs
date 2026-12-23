@@ -2189,22 +2189,88 @@ fn draw_open_modal(f: &mut TuiFrame, theme: Theme, input: &str, error: Option<&s
 
 /// Run the event-driven TUI.
 pub fn run(mut app: App) -> io::Result<()> {
+    // Best-effort terminal cleanup shared by the normal exit path AND the
+    // panic hook below. A leaked `PushKeyboardEnhancementFlags` (CSI-u mode)
+    // is exactly the "random chars when typing afterwards" symptom: the
+    // shell keeps receiving `CSI 97;5 u`-style sequences instead of plain
+    // text until the terminal window is reopened.
+    //
+    // `pop_keyboard` is false when the initial Push failed: popping what we
+    // never pushed could pop someone else's flags.
+    fn restore_terminal(pop_keyboard: bool) {
+        let mut out = io::stdout();
+        // Clear the kitty image while still in the alternate screen, then
+        // pop the keyboard flags we pushed, then leave ratatui's mode.
+        let _ = write!(out, "{}", delete_image(IMAGE_ID));
+        if pop_keyboard {
+            let _ = execute!(out, PopKeyboardEnhancementFlags);
+        }
+        let _ = out.flush();
+        ratatui::restore();
+    }
+
+    // Push progressive-enhancement flags FIRST so the flag is known before
+    // any hook/guard can fire (e.g. a panic inside `ratatui::init`).
     let mut keyboard_out = io::stdout();
-    let _ = execute!(
+    let keyboard_pushed = execute!(
         keyboard_out,
         PushKeyboardEnhancementFlags(
             KeyboardEnhancementFlags::REPORT_EVENT_TYPES
                 | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
         )
-    );
+    )
+    .is_ok();
+    let pushed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(keyboard_pushed));
+
+    // Install a panic hook that restores the terminal before unwinding /
+    // aborting, so even a crash doesn't leave the shell in CSI-u + raw +
+    // alternate-screen mode. The previous hook is restored on normal exit.
+    type Hook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
+    let previous_hook: std::sync::Arc<std::sync::Mutex<Option<Hook>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Some(std::panic::take_hook())));
+    let hook_prev = std::sync::Arc::clone(&previous_hook);
+    let hook_pushed = std::sync::Arc::clone(&pushed);
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal(hook_pushed.load(std::sync::atomic::Ordering::SeqCst));
+        // Call (don't take) the previous hook so repeated panics still print.
+        if let Ok(guard) = hook_prev.lock() {
+            if let Some(prev) = guard.as_ref() {
+                prev(info);
+            }
+        }
+    }));
+
+    // RAII fallback: restores on early return / `?` unwinding too. The
+    // explicit disarm below just avoids running it twice on success.
+    struct Guard {
+        armed: bool,
+        pushed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.armed {
+                restore_terminal(self.pushed.load(std::sync::atomic::Ordering::SeqCst));
+            }
+        }
+    }
+    let mut guard = Guard {
+        armed: true,
+        pushed: std::sync::Arc::clone(&pushed),
+    };
+
     let mut terminal = ratatui::init();
     let result = event_loop(&mut app, &mut terminal);
-    // Always clear the kitty image and restore the terminal.
-    let mut out = io::stdout();
-    let _ = execute!(out, PopKeyboardEnhancementFlags);
-    let _ = write!(out, "{}", delete_image(IMAGE_ID));
-    let _ = out.flush();
-    ratatui::restore();
+
+    // Normal exit: disarm the guard (we restore exactly once, here) and
+    // restore the previous panic hook.
+    guard.armed = false;
+    let _ours = std::panic::take_hook(); // removes our hook, restores default
+    if let Ok(mut slot) = previous_hook.lock() {
+        if let Some(prev) = slot.take() {
+            std::panic::set_hook(prev);
+        }
+    }
+    restore_terminal(keyboard_pushed);
     result
 }
 

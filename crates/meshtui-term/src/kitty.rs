@@ -26,6 +26,35 @@ const ST: &str = "\x1b\\";
 const CANVAS_Z_INDEX: i32 = i32::MIN;
 static TRANSFER_ID: AtomicU64 = AtomicU64::new(1);
 
+/// True when running inside tmux/screen: escape sequences must be wrapped
+/// in a DCS passthrough so the multiplexer forwards them to the outer
+/// terminal instead of swallowing them.
+fn in_passthrough() -> bool {
+    std::env::var_os("TMUX").is_some()
+        || std::env::var("TERM")
+            .map(|t| t.starts_with("screen") || t.starts_with("tmux"))
+            .unwrap_or(false)
+}
+
+/// Wrap a finished `ESC ... ST` sequence in tmux/screen DCS passthrough.
+///
+/// tmux requires every inner ESC doubled: `\x1bPtmux;` + escaped + `\x1b\\`.
+/// Non-multiplexed terminals get the sequence unchanged (zero cost).
+fn wrap_passthrough(seq: String) -> String {
+    wrap_passthrough_inner(seq, in_passthrough())
+}
+
+/// Pure wrapper core (explicit flag) so unit tests stay hermetic even when
+/// `cargo test` itself runs inside tmux.
+fn wrap_passthrough_inner(seq: String, passthrough: bool) -> String {
+    if !passthrough {
+        return seq;
+    }
+    // Double every ESC inside, then wrap the whole thing.
+    let inner = seq.replace('\x1b', "\x1b\x1b");
+    format!("\x1bPtmux;{inner}\x1b\\")
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum KittyError {
     #[error("memfd_create failed: {0}")]
@@ -166,9 +195,9 @@ impl FileImage {
     pub fn escape(&self, image_id: u32, width: u32, height: u32, cols: u32, rows: u32) -> String {
         let payload =
             base64::engine::general_purpose::STANDARD.encode(self.path.as_os_str().as_bytes());
-        format!(
+        wrap_passthrough(format!(
             "{ESC_G}f=32,s={width},v={height},t=f,a=T,q=2,i={image_id},p=1,z={CANVAS_Z_INDEX},C=1,c={cols},r={rows};{payload}{ST}"
-        )
+        ))
     }
 }
 
@@ -226,14 +255,14 @@ pub fn shm_transmit_escape(
     shm_path: &str,
 ) -> String {
     let payload = base64::engine::general_purpose::STANDARD.encode(shm_path.as_bytes());
-    format!(
+    wrap_passthrough(format!(
         "{ESC_G}f=32,s={width},v={height},t=s,a=T,q=2,i={image_id},p=1,z={CANVAS_Z_INDEX},C=1,c={cols},r={rows};{payload}{ST}"
-    )
+    ))
 }
 
 /// Escape sequence deleting an image (and its placements) by id.
 pub fn delete_image(image_id: u32) -> String {
-    format!("{ESC_G}a=d,d=I,q=2,i={image_id};{ST}")
+    wrap_passthrough(format!("{ESC_G}a=d,d=I,q=2,i={image_id};{ST}"))
 }
 
 /// Fallback: PNG-encode RGBA and produce chunked `t=f` escapes.
@@ -272,7 +301,12 @@ pub fn encode_png_fallback(
         };
         out.push(format!("{ESC_G}{header};{chunk}{ST}"));
     }
-    Ok(out)
+    // Wrap each chunk for tmux/screen passthrough (no-op elsewhere).
+    if in_passthrough() {
+        Ok(out.into_iter().map(wrap_passthrough).collect())
+    } else {
+        Ok(out)
+    }
 }
 
 /// Terminal pixel size via TIOCGWINSZ. Falls back to `None` when the
@@ -294,15 +328,32 @@ mod tests {
     #[test]
     fn shm_escape_golden() {
         let esc = shm_transmit_escape(7, 800, 600, 80, 30, "/meshtui-42-7");
+        // Normalized through the same wrapper so the test passes whether or
+        // not `cargo test` itself runs inside tmux.
         assert_eq!(
             esc,
-            "\x1b_Gf=32,s=800,v=600,t=s,a=T,q=2,i=7,p=1,z=-2147483648,C=1,c=80,r=30;L21lc2h0dWktNDItNw==\x1b\\"
+            wrap_passthrough(
+                "\x1b_Gf=32,s=800,v=600,t=s,a=T,q=2,i=7,p=1,z=-2147483648,C=1,c=80,r=30;L21lc2h0dWktNDItNw==\x1b\\".to_string()
+            )
         );
     }
 
     #[test]
     fn delete_escape_golden() {
-        assert_eq!(delete_image(42), "\x1b_Ga=d,d=I,q=2,i=42;\x1b\\");
+        assert_eq!(
+            delete_image(42),
+            wrap_passthrough("\x1b_Ga=d,d=I,q=2,i=42;\x1b\\".to_string())
+        );
+    }
+
+    #[test]
+    fn tmux_passthrough_wraps() {
+        let raw = "\x1b_Ga=d,d=I,q=2,i=42;\x1b\\".to_string();
+        assert_eq!(wrap_passthrough_inner(raw.clone(), false), raw);
+        assert_eq!(
+            wrap_passthrough_inner(raw, true),
+            "\x1bPtmux;\x1b\x1b_Ga=d,d=I,q=2,i=42;\x1b\x1b\\\x1b\\".to_string()
+        );
     }
 
     #[test]
@@ -310,9 +361,9 @@ mod tests {
         let rgba = vec![128u8; 64 * 64 * 4];
         let parts = encode_png_fallback(&rgba, 64, 64, 1, 20, 10).unwrap();
         assert!(!parts.is_empty());
-        assert!(
-            parts[0].starts_with("\x1b_Gf=100,t=d,a=T,q=2,i=1,p=1,z=-2147483648,C=1,c=20,r=10,m=")
-        );
+        // `contains` (not `starts_with`): inside tmux the chunk is wrapped
+        // in a `\x1bPtmux;` DCS passthrough.
+        assert!(parts[0].contains("f=100,t=d,a=T,q=2,i=1,p=1,z=-2147483648,C=1,c=20,r=10,m="));
         // last chunk must terminate the stream
         assert!(parts.last().unwrap().contains("m=0;"));
         assert!(parts.iter().all(|p| p.ends_with("\x1b\\")));
@@ -344,8 +395,9 @@ mod tests {
         img.write(&vec![1u8; 16 * 16 * 4], 16, 16).unwrap();
         assert_eq!(std::fs::read(&path).unwrap().len(), 16 * 16 * 4);
         let esc = img.escape(9, 16, 16, 80, 30);
-        assert!(esc
-            .starts_with("\x1b_Gf=32,s=16,v=16,t=f,a=T,q=2,i=9,p=1,z=-2147483648,C=1,c=80,r=30;"));
+        // `contains` (not `starts_with`): inside tmux the escape is wrapped
+        // in a `\x1bPtmux;` DCS passthrough.
+        assert!(esc.contains("f=32,s=16,v=16,t=f,a=T,q=2,i=9,p=1,z=-2147483648,C=1,c=80,r=30;"));
         drop(img);
         assert!(!path.exists());
     }
